@@ -12,7 +12,6 @@ struct BEVView: UIViewRepresentable {
         arView.session = viewModel.cameraManager.arSession
         arView.environment.background = .color(.black)
 
-        // Add lighting
         let lightEntity = Entity()
         lightEntity.components.set(PointLightComponent(color: .white, intensity: 1_000_000, attenuationRadius: 10.0))
         let lightAnchor = AnchorEntity(world: .zero)
@@ -20,7 +19,8 @@ struct BEVView: UIViewRepresentable {
         arView.scene.addAnchor(lightAnchor)
 
         context.coordinator.arView = arView
-        context.coordinator.setupSubscriptions(viewModel: viewModel)
+        context.coordinator.viewModel = viewModel
+        context.coordinator.setupSubscriptions()
         
         return arView
     }
@@ -34,12 +34,14 @@ struct BEVView: UIViewRepresentable {
     // MARK: - Coordinator
     class Coordinator {
         weak var arView: ARView?
+        weak var viewModel: BEVViewModel?
         private var cancellables = Set<AnyCancellable>()
         
         private var detectionAnchors: [UUID: AnchorEntity] = [:]
-        private var lineAnchors: [UUID: AnchorEntity] = [:]
 
-        func setupSubscriptions(viewModel: BEVViewModel) {
+        func setupSubscriptions() {
+            guard let viewModel = viewModel else { return }
+            
             viewModel.$objectDetections
                 .combineLatest(viewModel.$latestFrame)
                 .receive(on: RunLoop.main)
@@ -56,19 +58,25 @@ struct BEVView: UIViewRepresentable {
             var updatedDetectionIDs = Set<UUID>()
 
             for detection in detections {
+                // Avoid processing detections that already have a world position
+                guard detection.worldPosition == nil else {
+                    updatedDetectionIDs.insert(detection.id)
+                    continue
+                }
+
                 let screenPos = CGPoint(x: detection.boundingBox.midX * viewSize.width,
                                       y: detection.boundingBox.midY * viewSize.height)
                 
                 if let worldTransform = self.findTransform(at: screenPos, in: arView) {
                     let worldPosition = simd_make_float3(worldTransform.columns.3)
                     
+                    // Update the ViewModel with the new 3D position
+                    viewModel?.updateWorldPosition(for: detection.id, position: worldPosition)
+                    
                     // Create or update the main object model (cube or stick figure)
                     let anchor = self.createOrUpdateAnchor(for: detection, at: worldPosition)
                     if anchor.scene == nil { arView.scene.addAnchor(anchor) }
-                    
-                    // Create or update the radar line
-                    self.createOrUpdateLine(to: worldPosition, for: detection.id)
-                    
+                                        
                     updatedDetectionIDs.insert(detection.id)
                 }
             }
@@ -78,7 +86,6 @@ struct BEVView: UIViewRepresentable {
             let staleIDs = oldIDs.subtracting(updatedDetectionIDs)
             for id in staleIDs {
                 if let anchor = detectionAnchors.removeValue(forKey: id) { anchor.removeFromParent() }
-                if let lineAnchor = lineAnchors.removeValue(forKey: id) { lineAnchor.removeFromParent() }
             }
         }
         
@@ -119,8 +126,7 @@ struct BEVView: UIViewRepresentable {
                 
                 let textBlock = self.makeTextBlockEntity(label: detection.label, distance: "...")
                 model.addChild(textBlock)
-                // Position the text block on the front surface of the model
-                textBlock.position = [0, 0, 0.155] // Slightly in front of the model's surface
+                textBlock.position = [0, 0, 0.155]
 
                 let newAnchor = AnchorEntity(world: position)
                 newAnchor.addChild(model)
@@ -129,70 +135,24 @@ struct BEVView: UIViewRepresentable {
             }
         }
         
-        private func createOrUpdateLine(to endPoint: simd_float3, for detectionID: UUID) {
-            guard let arView = self.arView else { return }
-            let startPoint = arView.cameraTransform.translation
-            
-            let distance = length(endPoint - startPoint)
-            let midpoint = (startPoint + endPoint) / 2
-            
-            let directionVector = normalize(endPoint - startPoint)
-            
-            let orientation: simd_quatf
-            // Check for the edge case where the direction is nearly parallel to the Y-axis.
-            if abs(dot(directionVector, [0, 1, 0])) > 0.99 {
-                // If the line is almost vertical, use a simple rotation.
-                orientation = simd_quatf(from: [0, 1, 0], to: directionVector)
-            } else {
-                orientation = simd_quatf(from: [0, 1, 0], to: directionVector)
-            }
-            
-            if let lineAnchor = lineAnchors[detectionID] {
-                // Update existing line
-                if let lineModel = lineAnchor.children.first as? ModelEntity {
-                    lineModel.transform.scale.y = distance
-                }
-                lineAnchor.transform.translation = midpoint
-                lineAnchor.transform.rotation = orientation
-            } else {
-                // Create new line
-                let lineMaterial = UnlitMaterial(color: .cyan.withAlphaComponent(0.5))
-                let lineMesh = MeshResource.generateBox(width: 0.01, height: 1.0, depth: 0.01)
-                let lineModel = ModelEntity(mesh: lineMesh, materials: [lineMaterial])
-                lineModel.transform.scale.y = distance
-                
-                let lineAnchor = AnchorEntity()
-                lineAnchor.addChild(lineModel)
-                lineAnchor.transform.translation = midpoint
-                lineAnchor.transform.rotation = orientation
-                
-                lineAnchors[detectionID] = lineAnchor
-                arView.scene.addAnchor(lineAnchor)
-            }
-        }
-        
         private func makeTextBlockEntity(label: String, distance: String) -> Entity {
             let textBlock = Entity()
-
-            // Background plane
             let panelMesh = MeshResource.generatePlane(width: 0.2, height: 0.1, cornerRadius: 0.02)
             let panelMaterial = UnlitMaterial(color: .black.withAlphaComponent(0.6))
             let panel = ModelEntity(mesh: panelMesh, materials: [panelMaterial])
             textBlock.addChild(panel)
 
-            // Label text
             let labelMesh = MeshResource.generateText(label, extrusionDepth: 0.005, font: .systemFont(ofSize: 0.04))
             let labelMaterial = SimpleMaterial(color: .white, isMetallic: false)
             let labelEntity = ModelEntity(mesh: labelMesh, materials: [labelMaterial])
-            labelEntity.position = [0, 0.015, 0.005] // Position within the panel
+            labelEntity.position = [0, 0.015, 0.005]
             panel.addChild(labelEntity)
 
-            // Distance text
             let distanceMesh = MeshResource.generateText(distance, extrusionDepth: 0.005, font: .systemFont(ofSize: 0.04))
             let distanceMaterial = SimpleMaterial(color: .yellow, isMetallic: false)
             let distanceEntity = ModelEntity(mesh: distanceMesh, materials: [distanceMaterial])
             distanceEntity.name = "distanceLabel"
-            distanceEntity.position = [0, -0.025, 0.005] // Position within the panel
+            distanceEntity.position = [0, -0.025, 0.005]
             panel.addChild(distanceEntity)
 
             return textBlock
@@ -207,7 +167,6 @@ struct BEVView: UIViewRepresentable {
             torso.position = [0, 0.2, 0]
             person.addChild(head)
             person.addChild(torso)
-            // Simplified for brevity
             return person
         }
         

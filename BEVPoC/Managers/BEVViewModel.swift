@@ -60,5 +60,16 @@ class BEVViewModel: ObservableObject {
     func stopCamera() {
         cameraManager.stopSession()
     }
+    
+    /// Updates a specific detection result with its calculated 3D world position.
+    /// This method is called from the BEVView coordinator after a successful raycast.
+    func updateWorldPosition(for detectionID: UUID, position: simd_float3) {
+        // This operation needs to be on the main thread as it will trigger UI updates.
+        DispatchQueue.main.async {
+            if let index = self.objectDetections.firstIndex(where: { $0.id == detectionID }) {
+                self.objectDetections[index].worldPosition = position
+            }
+        }
+    }
 }
     
