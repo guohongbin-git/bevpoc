@@ -3,13 +3,15 @@ import CoreML
 import Vision
 import UIKit
 import Combine
+import simd
 
 struct DetectionResult: Identifiable {
     let id = UUID()
     let boundingBox: CGRect
     let confidence: Float
     let label: String
-    var distance: Float?
+    var distance: Float? // Will be deprecated
+    var worldPosition: simd_float3?
 }
 
 class ObjectDetectionManager: ObservableObject {
